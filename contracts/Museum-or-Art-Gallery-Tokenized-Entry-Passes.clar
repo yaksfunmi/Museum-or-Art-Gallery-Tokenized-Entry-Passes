@@ -177,3 +177,77 @@
     (ok true)
   )
 )
+
+(define-map patron-loyalty principal {
+  total-visits: uint,
+  loyalty-points: uint,
+  tier: (string-ascii 10),
+  last-visit-museum: (optional principal)
+})
+
+(define-map loyalty-tiers (string-ascii 10) {
+  min-visits: uint,
+  point-multiplier: uint,
+  discount-percent: uint
+})
+
+(define-constant ERR-LOYALTY-NOT-FOUND (err u108))
+
+(define-private (initialize-loyalty-tiers)
+  (begin
+    (map-set loyalty-tiers "bronze" {min-visits: u3, point-multiplier: u1, discount-percent: u5})
+    (map-set loyalty-tiers "silver" {min-visits: u10, point-multiplier: u2, discount-percent: u10})
+    (map-set loyalty-tiers "gold" {min-visits: u25, point-multiplier: u3, discount-percent: u15})
+    (map-set loyalty-tiers "platinum" {min-visits: u50, point-multiplier: u5, discount-percent: u20})
+  )
+)
+
+(define-private (determine-loyalty-tier (visit-count uint))
+  (if (>= visit-count u50) "platinum"
+    (if (>= visit-count u25) "gold"
+      (if (>= visit-count u10) "silver"
+        (if (>= visit-count u3) "bronze" "none")))))
+
+(define-private (calculate-loyalty-discount (user principal) (base-price uint))
+  (match (map-get? patron-loyalty user)
+    loyalty-data
+      (let ((tier (get tier loyalty-data))
+            (tier-info (unwrap! (map-get? loyalty-tiers tier) base-price)))
+        (- base-price (/ (* base-price (get discount-percent tier-info)) u100)))
+    base-price))
+
+(define-public (award-loyalty-points (token-id uint))
+  (let ((pass-info (unwrap! (map-get? passes token-id) ERR-NOT-FOUND))
+        (owner (unwrap! (nft-get-owner? museum-pass token-id) ERR-NOT-FOUND))
+        (museum (get museum pass-info)))
+    (asserts! (is-eq tx-sender owner) ERR-OWNER-ONLY)
+    (asserts! (get used pass-info) ERR-NOT-FOUND)
+    (let ((current-loyalty (default-to {total-visits: u0, loyalty-points: u0, tier: "none", last-visit-museum: none}
+                           (map-get? patron-loyalty owner)))
+          (new-visits (+ (get total-visits current-loyalty) u1))
+          (new-tier (determine-loyalty-tier new-visits))
+          (tier-data (unwrap! (map-get? loyalty-tiers new-tier) ERR-LOYALTY-NOT-FOUND))
+          (points-earned (* u10 (get point-multiplier tier-data)))
+          (new-points (+ (get loyalty-points current-loyalty) points-earned)))
+      (map-set patron-loyalty owner {
+        total-visits: new-visits,
+        loyalty-points: new-points,
+        tier: new-tier,
+        last-visit-museum: (some museum)})
+      (ok points-earned))))
+
+(define-public (redeem-loyalty-discount (user principal) (points-to-use uint))
+  (let ((loyalty-data (unwrap! (map-get? patron-loyalty user) ERR-LOYALTY-NOT-FOUND)))
+    (asserts! (>= (get loyalty-points loyalty-data) points-to-use) ERR-INSUFFICIENT-PAYMENT)
+    (map-set patron-loyalty user 
+      (merge loyalty-data {loyalty-points: (- (get loyalty-points loyalty-data) points-to-use)}))
+    (ok (/ points-to-use u10))))
+
+(define-read-only (get-patron-loyalty (user principal))
+  (map-get? patron-loyalty user))
+
+(define-read-only (get-loyalty-tier-info (tier (string-ascii 10)))
+  (map-get? loyalty-tiers tier))
+
+(define-read-only (calculate-discounted-price (user principal) (base-price uint))
+  (ok (calculate-loyalty-discount user base-price)))
