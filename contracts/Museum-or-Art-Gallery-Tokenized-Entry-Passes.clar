@@ -251,3 +251,90 @@
 
 (define-read-only (calculate-discounted-price (user principal) (base-price uint))
   (ok (calculate-loyalty-discount user base-price)))
+
+
+  (define-data-var voucher-id-nonce uint u0)
+
+(define-map gift-vouchers uint {
+  giver: principal,
+  recipient: principal,
+  museum: principal,
+  max-tier-value: uint,
+  expiration: uint,
+  redeemed: bool
+})
+
+(define-constant ERR-VOUCHER-NOT-FOUND (err u109))
+(define-constant ERR-VOUCHER-EXPIRED (err u110))
+(define-constant ERR-VOUCHER-REDEEMED (err u111))
+(define-constant ERR-UNAUTHORIZED-RECIPIENT (err u112))
+(define-constant ERR-TIER-EXCEEDS-VOUCHER (err u113))
+
+(define-public (purchase-gift-voucher (recipient principal) (museum principal) (tier (string-ascii 20)) (expiration-blocks uint))
+  (let (
+    (voucher-id (+ (var-get voucher-id-nonce) u1))
+    (museum-info (unwrap! (map-get? museums museum) ERR-NOT-FOUND))
+    (tier-pricing (unwrap! (map-get? tier-prices museum) ERR-NOT-FOUND))
+    (tier-value (if (is-eq tier "basic") (get basic tier-pricing)
+                 (if (is-eq tier "premium") (get premium tier-pricing)
+                 (if (is-eq tier "vip") (get vip tier-pricing) u0))))
+  )
+    (asserts! (get active museum-info) ERR-MUSEUM-INACTIVE)
+    (asserts! (> tier-value u0) ERR-INVALID-TIER)
+    (try! (stx-transfer? tier-value tx-sender museum))
+    (map-set gift-vouchers voucher-id {
+      giver: tx-sender,
+      recipient: recipient,
+      museum: museum,
+      max-tier-value: tier-value,
+      expiration: (+ stacks-block-height expiration-blocks),
+      redeemed: false
+    })
+    (var-set voucher-id-nonce voucher-id)
+    (ok voucher-id)
+  )
+)
+
+(define-public (redeem-gift-voucher (voucher-id uint) (desired-tier (string-ascii 20)) (duration uint))
+  (let (
+    (voucher-info (unwrap! (map-get? gift-vouchers voucher-id) ERR-VOUCHER-NOT-FOUND))
+    (museum (get museum voucher-info))
+    (tier-pricing (unwrap! (map-get? tier-prices museum) ERR-NOT-FOUND))
+    (desired-price (if (is-eq desired-tier "basic") (get basic tier-pricing)
+                   (if (is-eq desired-tier "premium") (get premium tier-pricing)
+                   (if (is-eq desired-tier "vip") (get vip tier-pricing) u0))))
+    (token-id (+ (var-get token-id-nonce) u1))
+  )
+    (asserts! (is-eq tx-sender (get recipient voucher-info)) ERR-UNAUTHORIZED-RECIPIENT)
+    (asserts! (not (get redeemed voucher-info)) ERR-VOUCHER-REDEEMED)
+    (asserts! (>= (get expiration voucher-info) stacks-block-height) ERR-VOUCHER-EXPIRED)
+    (asserts! (<= desired-price (get max-tier-value voucher-info)) ERR-TIER-EXCEEDS-VOUCHER)
+    (asserts! (> desired-price u0) ERR-INVALID-TIER)
+    (try! (nft-mint? museum-pass token-id tx-sender))
+    (map-set passes token-id {
+      museum: museum,
+      tier: desired-tier,
+      expiration: (+ stacks-block-height duration),
+      resale-price: none,
+      resaleable: true,
+      used: false
+    })
+    (map-set gift-vouchers voucher-id (merge voucher-info {redeemed: true}))
+    (var-set token-id-nonce token-id)
+    (ok token-id)
+  )
+)
+
+(define-read-only (get-gift-voucher-info (voucher-id uint))
+  (map-get? gift-vouchers voucher-id)
+)
+
+(define-read-only (is-voucher-valid (voucher-id uint))
+  (match (map-get? gift-vouchers voucher-id)
+    voucher-info (and 
+      (not (get redeemed voucher-info))
+      (>= (get expiration voucher-info) stacks-block-height)
+    )
+    false
+  )
+)
