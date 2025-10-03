@@ -338,3 +338,91 @@
     false
   )
 )
+
+(define-data-var exhibition-id-nonce uint u0)
+
+(define-map exhibitions uint {
+  museum: principal,
+  title: (string-ascii 100),
+  start-block: uint,
+  end-block: uint,
+  min-tier-required: (string-ascii 20),
+  active: bool,
+  visitor-count: uint
+})
+
+(define-map exhibition-visits {exhibition-id: uint, visitor: principal} {
+  visit-block: uint,
+  pass-id: uint
+})
+
+(define-constant ERR-EXHIBITION-NOT-FOUND (err u114))
+(define-constant ERR-EXHIBITION-INACTIVE (err u115))
+(define-constant ERR-EXHIBITION-NOT-STARTED (err u116))
+(define-constant ERR-EXHIBITION-ENDED (err u117))
+(define-constant ERR-INSUFFICIENT-TIER (err u118))
+
+(define-private (tier-rank (tier (string-ascii 20)))
+  (if (is-eq tier "vip") u3
+    (if (is-eq tier "premium") u2
+      (if (is-eq tier "basic") u1 u0))))
+
+(define-public (create-exhibition (title (string-ascii 100)) (start-blocks uint) (duration uint) (min-tier (string-ascii 20)))
+  (let ((exhibition-id (+ (var-get exhibition-id-nonce) u1))
+        (museum-info (unwrap! (map-get? museums tx-sender) ERR-NOT-FOUND)))
+    (asserts! (get active museum-info) ERR-MUSEUM-INACTIVE)
+    (asserts! (> (tier-rank min-tier) u0) ERR-INVALID-TIER)
+    (map-set exhibitions exhibition-id {
+      museum: tx-sender,
+      title: title,
+      start-block: (+ stacks-block-height start-blocks),
+      end-block: (+ stacks-block-height start-blocks duration),
+      min-tier-required: min-tier,
+      active: true,
+      visitor-count: u0
+    })
+    (var-set exhibition-id-nonce exhibition-id)
+    (ok exhibition-id)))
+
+(define-public (visit-exhibition (exhibition-id uint) (pass-id uint))
+  (let ((exhibition (unwrap! (map-get? exhibitions exhibition-id) ERR-EXHIBITION-NOT-FOUND))
+        (pass-info (unwrap! (map-get? passes pass-id) ERR-NOT-FOUND))
+        (pass-owner (unwrap! (nft-get-owner? museum-pass pass-id) ERR-NOT-FOUND)))
+    (asserts! (is-eq tx-sender pass-owner) ERR-OWNER-ONLY)
+    (asserts! (get active exhibition) ERR-EXHIBITION-INACTIVE)
+    (asserts! (>= stacks-block-height (get start-block exhibition)) ERR-EXHIBITION-NOT-STARTED)
+    (asserts! (<= stacks-block-height (get end-block exhibition)) ERR-EXHIBITION-ENDED)
+    (asserts! (is-eq (get museum pass-info) (get museum exhibition)) ERR-NOT-FOUND)
+    (asserts! (is-pass-valid pass-id) ERR-EXPIRED)
+    (asserts! (>= (tier-rank (get tier pass-info)) (tier-rank (get min-tier-required exhibition))) ERR-INSUFFICIENT-TIER)
+    (map-set exhibition-visits {exhibition-id: exhibition-id, visitor: tx-sender} {
+      visit-block: stacks-block-height,
+      pass-id: pass-id
+    })
+    (map-set exhibitions exhibition-id (merge exhibition {visitor-count: (+ (get visitor-count exhibition) u1)}))
+    (ok true)))
+
+(define-public (toggle-exhibition-status (exhibition-id uint) (active bool))
+  (let ((exhibition (unwrap! (map-get? exhibitions exhibition-id) ERR-EXHIBITION-NOT-FOUND)))
+    (asserts! (is-eq tx-sender (get museum exhibition)) ERR-OWNER-ONLY)
+    (map-set exhibitions exhibition-id (merge exhibition {active: active}))
+    (ok true)))
+
+(define-read-only (get-exhibition-info (exhibition-id uint))
+  (map-get? exhibitions exhibition-id))
+
+(define-read-only (get-exhibition-visit (exhibition-id uint) (visitor principal))
+  (map-get? exhibition-visits {exhibition-id: exhibition-id, visitor: visitor}))
+
+(define-read-only (can-access-exhibition (exhibition-id uint) (pass-id uint))
+  (match (map-get? exhibitions exhibition-id)
+    exhibition (match (map-get? passes pass-id)
+      pass-info (ok (and
+        (get active exhibition)
+        (>= stacks-block-height (get start-block exhibition))
+        (<= stacks-block-height (get end-block exhibition))
+        (is-eq (get museum pass-info) (get museum exhibition))
+        (is-pass-valid pass-id)
+        (>= (tier-rank (get tier pass-info)) (tier-rank (get min-tier-required exhibition)))))
+      (ok false))
+    (ok false)))
