@@ -426,3 +426,82 @@
         (>= (tier-rank (get tier pass-info)) (tier-rank (get min-tier-required exhibition)))))
       (ok false))
     (ok false)))
+
+
+(define-data-var auction-id-nonce uint u0)
+
+(define-map auctions uint {
+  museum: principal,
+  title: (string-ascii 100),
+  experience-tier: (string-ascii 20),
+  start-block: uint,
+  end-block: uint,
+  min-bid: uint,
+  highest-bid: uint,
+  highest-bidder: (optional principal),
+  settled: bool
+})
+
+(define-map auction-bids {auction-id: uint, bidder: principal} {
+  bid-amount: uint,
+  bid-block: uint
+})
+
+(define-constant ERR-AUCTION-NOT-FOUND (err u119))
+(define-constant ERR-AUCTION-NOT-STARTED (err u120))
+(define-constant ERR-AUCTION-ENDED (err u121))
+(define-constant ERR-BID-TOO-LOW (err u122))
+(define-constant ERR-AUCTION-NOT-ENDED (err u123))
+(define-constant ERR-AUCTION-SETTLED (err u124))
+
+(define-public (create-auction (title (string-ascii 100)) (tier (string-ascii 20)) (start-blocks uint) (duration uint) (min-bid uint))
+  (let ((auction-id (+ (var-get auction-id-nonce) u1))
+        (museum-info (unwrap! (map-get? museums tx-sender) ERR-NOT-FOUND)))
+    (asserts! (get active museum-info) ERR-MUSEUM-INACTIVE)
+    (asserts! (> (tier-rank tier) u0) ERR-INVALID-TIER)
+    (map-set auctions auction-id {
+      museum: tx-sender,
+      title: title,
+      experience-tier: tier,
+      start-block: (+ stacks-block-height start-blocks),
+      end-block: (+ stacks-block-height start-blocks duration),
+      min-bid: min-bid,
+      highest-bid: u0,
+      highest-bidder: none,
+      settled: false
+    })
+    (var-set auction-id-nonce auction-id)
+    (ok auction-id)))
+
+(define-public (place-bid (auction-id uint) (bid-amount uint))
+  (let ((auction (unwrap! (map-get? auctions auction-id) ERR-AUCTION-NOT-FOUND))
+        (previous-bid (map-get? auction-bids {auction-id: auction-id, bidder: tx-sender})))
+    (asserts! (>= stacks-block-height (get start-block auction)) ERR-AUCTION-NOT-STARTED)
+    (asserts! (< stacks-block-height (get end-block auction)) ERR-AUCTION-ENDED)
+    (asserts! (not (get settled auction)) ERR-AUCTION-SETTLED)
+    (asserts! (>= bid-amount (get min-bid auction)) ERR-BID-TOO-LOW)
+    (asserts! (> bid-amount (get highest-bid auction)) ERR-BID-TOO-LOW)
+    (try! (stx-transfer? bid-amount tx-sender (as-contract tx-sender)))
+    (match previous-bid
+      prev (try! (as-contract (stx-transfer? (get bid-amount prev) tx-sender tx-sender)))
+      true)
+    (map-set auction-bids {auction-id: auction-id, bidder: tx-sender} {bid-amount: bid-amount, bid-block: stacks-block-height})
+    (map-set auctions auction-id (merge auction {highest-bid: bid-amount, highest-bidder: (some tx-sender)}))
+    (ok true)))
+
+(define-public (settle-auction (auction-id uint))
+  (let ((auction (unwrap! (map-get? auctions auction-id) ERR-AUCTION-NOT-FOUND)))
+    (asserts! (>= stacks-block-height (get end-block auction)) ERR-AUCTION-NOT-ENDED)
+    (asserts! (not (get settled auction)) ERR-AUCTION-SETTLED)
+    (match (get highest-bidder auction)
+      winner (begin
+        (try! (as-contract (stx-transfer? (get highest-bid auction) tx-sender (get museum auction))))
+        (map-set auctions auction-id (merge auction {settled: true}))
+        (ok (some winner)))
+      (begin (map-set auctions auction-id (merge auction {settled: true})) (ok none)))))
+
+(define-read-only (get-auction-info (auction-id uint))
+  (map-get? auctions auction-id))
+
+(define-read-only (get-bid-info (auction-id uint) (bidder principal))
+  (map-get? auction-bids {auction-id: auction-id, bidder: bidder}))
